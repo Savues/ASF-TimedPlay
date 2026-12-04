@@ -39,7 +39,7 @@ namespace TimedPlay;
 ///     deliberately mirrors a call that already exists in ASF's own source.
 /// </remarks>
 [Export(typeof(IPlugin))]
-internal sealed class TimedPlayPlugin : IPlugin, IBot, IBotCommand2, IBotConnection {
+internal sealed class TimedPlayPlugin : IPlugin, IBot, IBotCommand, IBotConnection {
 	private const string Command = "playfor";
 	private const string CommandShort = "f";
 	private const string SubCommandStatus = "status";
@@ -77,15 +77,15 @@ internal sealed class TimedPlayPlugin : IPlugin, IBot, IBotCommand2, IBotConnect
 	[JsonInclude]
 	public Version Version => typeof(TimedPlayPlugin).Assembly.GetName().Version ?? throw new InvalidOperationException(nameof(Version));
 
-	public Task OnLoaded() {
+	public Task OnLoaded(CancellationToken cancellationToken) {
 		_stdDumpTimer = new Timer(ExecuteStdDump, null, AutoStdInterval, AutoStdInterval);
 
 		return Task.CompletedTask;
 	}
 
-	public Task OnBotInit(Bot bot) => Task.CompletedTask;
+	public Task OnBotInit(Bot bot, CancellationToken cancellationToken) => Task.CompletedTask;
 
-	public Task OnBotDestroy(Bot bot) {
+	public Task OnBotDestroy(Bot bot, CancellationToken cancellationToken) {
 		if (Sessions.TryRemove(bot.BotName, out BotSession? session)) {
 			session.Dispose();
 		}
@@ -104,7 +104,7 @@ internal sealed class TimedPlayPlugin : IPlugin, IBot, IBotCommand2, IBotConnect
 
 		foreach (Bot bot in bots.Where(static bot => bot.IsConnectedAndLoggedOn)) {
 			try {
-				string? response = await bot.Commands.Response(EAccess.Owner, "std").ConfigureAwait(false);
+				string? response = await bot.Commands.Response(EBotUserAccess.Owner, "std").ConfigureAwait(false);
 
 				bot.ArchiLogger.LogGenericInfo($"[TimedPlay] auto std for {bot.BotName}: {response ?? "<no response>"}");
 			} catch (Exception e) {
@@ -113,7 +113,7 @@ internal sealed class TimedPlayPlugin : IPlugin, IBot, IBotCommand2, IBotConnect
 		}
 	}
 
-	public Task OnBotLoggedOn(Bot bot) {
+	public Task OnBotLoggedOn(Bot bot, CancellationToken cancellationToken) {
 		// A reconnect wipes whatever ASF was playing, so restore active games immediately instead of waiting for heartbeat.
 		if (Sessions.TryGetValue(bot.BotName, out BotSession? session) && session.HasActiveTasks) {
 			_ = session.ReassertAsync();
@@ -122,7 +122,7 @@ internal sealed class TimedPlayPlugin : IPlugin, IBot, IBotCommand2, IBotConnect
 		return Task.CompletedTask;
 	}
 
-	public Task OnBotDisconnected(Bot bot, EResult reason) {
+	public Task OnBotDisconnected(Bot bot, EResult reason, CancellationToken cancellationToken) {
 		if (Sessions.TryGetValue(bot.BotName, out BotSession? session) && session.HasActiveTasks) {
 			bot.ArchiLogger.LogGenericWarning($"{Command}: active games on {bot.BotName} were interrupted by a Steam disconnect ({reason}); they will be restored on reconnect.");
 		}
@@ -130,12 +130,12 @@ internal sealed class TimedPlayPlugin : IPlugin, IBot, IBotCommand2, IBotConnect
 		return Task.CompletedTask;
 	}
 
-	public async Task<string?> OnBotCommand(Bot bot, EAccess access, string message, string[] args, ulong steamID = 0) {
+	public async Task<string?> OnBotCommand(Bot bot, EBotUserAccess access, string message, string[] args, ulong steamID = 0, CancellationToken cancellationToken = default) {
 		if ((args.Length < 1) || !IsCommand(args[0])) {
 			return null;
 		}
 
-		if (access < EAccess.Operator) {
+		if (access < EBotUserAccess.Operator) {
 			return null;
 		}
 
@@ -171,7 +171,7 @@ internal sealed class TimedPlayPlugin : IPlugin, IBot, IBotCommand2, IBotConnect
 		}
 
 		if (subCommand.Equals(SubCommandCancel, StringComparison.OrdinalIgnoreCase)) {
-			if (access < EAccess.Master) {
+			if (access < EBotUserAccess.Master) {
 				return null;
 			}
 
@@ -205,7 +205,7 @@ internal sealed class TimedPlayPlugin : IPlugin, IBot, IBotCommand2, IBotConnect
 		}
 
 		if (subCommand.Equals(SubCommandStop, StringComparison.OrdinalIgnoreCase)) {
-			if (access < EAccess.Master) {
+			if (access < EBotUserAccess.Master) {
 				return null;
 			}
 
@@ -238,7 +238,7 @@ internal sealed class TimedPlayPlugin : IPlugin, IBot, IBotCommand2, IBotConnect
 			return string.Join(Environment.NewLine, (IEnumerable<string>) stopResponses);
 		}
 
-		if (access < EAccess.Master) {
+		if (access < EBotUserAccess.Master) {
 			return null;
 		}
 

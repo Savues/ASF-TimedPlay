@@ -11,7 +11,7 @@
     .\build.ps1
 
 .EXAMPLE
-    .\build.ps1 -AsfVersion 6.3.10.3
+    .\build.ps1 -AsfVersion 7.0.0.11
 
 .EXAMPLE
     .\build.ps1 -AsfDirectory C:\path\to\ASF
@@ -45,7 +45,7 @@ function Test-LibReady {
 if ($AsfDirectory) {
     Write-Host "Using reference assemblies from $AsfDirectory" -ForegroundColor Cyan
 }
-elseif (-not (Test-LibReady)) {
+elseif ($PSBoundParameters.ContainsKey('AsfVersion') -or (-not (Test-LibReady))) {
     if (-not $AsfVersion) {
         $headers = @{ 'User-Agent' = 'TimedPlay-build' }
 

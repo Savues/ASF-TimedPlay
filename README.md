@@ -15,7 +15,7 @@ ASF 原生只有 `pause& <秒>`(到点自动恢复)和 `play`(手动模式,会�
 **3.** 重启 ASF,日志出现这两行就成功了
 
 ```
-InitPlugins() 正在加载 TimedPlayPlugin V1.7.2.0……
+InitPlugins() 正在加载 TimedPlayPlugin V1.8.0.0……
 InitPlugins() TimedPlayPlugin 加载成功！
 ```
 
@@ -252,7 +252,7 @@ playfor: all games finished on Savues, games stopped, cards farming left paused 
 
 ## 从源码构建
 
-需要 .NET 10 SDK(ASF 6.3.10.3 的目标框架是 `net10.0`)。
+需要 .NET 11 SDK(ASF 7.0.0.11 的目标框架是 `net11.0`)。
 
 ```powershell
 git clone https://github.com/Savues/ASF-TimedPlay.git
@@ -260,12 +260,12 @@ cd ASF-TimedPlay
 .\build.ps1
 ```
 
-`build.ps1` 会自动下载 ASF generic 发行版并提取编译所需的三个引用程序集到 `lib\`(该目录已 gitignore,不会被提交),然后输出到 `bin\Release\net10.0\TimedPlay.dll`。
+`build.ps1` 会自动下载 ASF generic 发行版并提取编译所需的三个引用程序集到 `lib\`(该目录已 gitignore,不会被提交),然后输出到 `bin\Release\net11.0\TimedPlay.dll`。
 
 可选参数:
 
 ```powershell
-.\build.ps1 -AsfVersion 6.3.10.3              # 固定 ASF 版本,默认取最新 release
+.\build.ps1 -AsfVersion 7.0.0.11              # 固定 ASF 版本,默认取最新 release
 .\build.ps1 -AsfDirectory C:\path\to\ASF     # 直接用现成的 ASF 安装目录
 .\build.ps1 -Configuration Debug             # Debug 构建
 ```
@@ -273,8 +273,8 @@ cd ASF-TimedPlay
 打 tag 即可触发 CI 自动构建并发布 Release:
 
 ```bash
-git tag v1.7.2
-git push origin v1.7.2
+git tag v1.8.0
+git push origin v1.8.0
 ```
 
 CI 会用 tag 的版本号自动设置程序集版本，执行完整裁剪检查，自动打包 `TimedPlay.zip` 并发布到 GitHub Releases。
@@ -285,8 +285,8 @@ CI 会用 tag 的版本号自动设置程序集版本，执行完整裁剪检查
 
 | 项目 | 值 |
 |---|---|
-| 最低 ASF 版本 | 6.3.10.3 |
-| 目标框架 | net10.0 |
+| 最低 ASF 版本 | 7.0.0.11 |
+| 目标框架 | net11.0 |
 | ASF 变体 | generic 必需,OS-specific 可能可用 |
 | 插件依赖 | 无 |
 

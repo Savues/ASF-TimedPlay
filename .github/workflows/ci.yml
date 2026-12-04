@@ -22,11 +22,11 @@ jobs:
       - name: Setup .NET
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '10.0.x'
+          dotnet-version: '11.0.x'
 
       - name: Build
         shell: pwsh
-        run: ./build.ps1 -AsfVersion 6.3.10.3
+        run: ./build.ps1 -AsfVersion 7.0.0.11
 
       # ASF's Windows release is a trimmed single-file build: ILLink drops every BCL member ASF itself never
       # calls, so a plugin that touches one compiles fine and only throws MissingMethodException at runtime.
@@ -34,7 +34,7 @@ jobs:
       - name: Produce a trimmed ASF reference set
         shell: bash
         run: |
-          git clone --depth 1 --branch 6.3.10.3 --recurse-submodules --shallow-submodules \
+          git clone --depth 1 --branch 7.0.0.11 --recurse-submodules --shallow-submodules \
             https://github.com/JustArchiNET/ArchiSteamFarm.git "${RUNNER_TEMP}/asf-src"
           dotnet publish "${RUNNER_TEMP}/asf-src/ArchiSteamFarm/ArchiSteamFarm.csproj" \
             -c Release -r win-x64 --self-contained true \
@@ -49,7 +49,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path package/plugins/TimedPlay | Out-Null
-          Copy-Item bin/Release/net10.0/TimedPlay.dll package/plugins/TimedPlay/
+          Copy-Item bin/Release/net11.0/TimedPlay.dll package/plugins/TimedPlay/
           if (Test-Path LICENSE) { Copy-Item LICENSE package/plugins/TimedPlay/ }
           if (Test-Path README.md) { Copy-Item README.md package/plugins/TimedPlay/ }
           Compress-Archive -Path package/plugins -DestinationPath TimedPlay.zip -Force

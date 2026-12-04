@@ -1,13 +1,13 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
 	<PropertyGroup>
-		<TargetFramework>net10.0</TargetFramework>
+		<TargetFramework>net11.0</TargetFramework>
 		<AssemblyName>TimedPlay</AssemblyName>
 		<RootNamespace>TimedPlay</RootNamespace>
 		<Nullable>enable</Nullable>
 		<LangVersion>preview</LangVersion>
-		<AssemblyVersion>1.7.2.0</AssemblyVersion>
-		<FileVersion>1.7.2.0</FileVersion>
+		<AssemblyVersion>1.8.0.0</AssemblyVersion>
+		<FileVersion>1.8.0.0</FileVersion>
 		<Description>ASF plugin adding a `playfor` command that runs games for a fixed amount of time and then stops them.</Description>
 	</PropertyGroup>
 
