@@ -15,7 +15,7 @@ ASF 原生只有 `pause& <秒>`(到点自动恢复)和 `play`(手动模式,会�
 **3.** 重启 ASF,日志出现这两行就成功了
 
 ```
-InitPlugins() 正在加载 TimedPlayPlugin V1.8.0.0……
+InitPlugins() 正在加载 TimedPlayPlugin V1.9.0.0……
 InitPlugins() TimedPlayPlugin 加载成功！
 ```
 
@@ -28,7 +28,8 @@ InitPlugins() TimedPlayPlugin 加载成功！
 ## 命令
 
 ```
-playfor|f [Bots] <AppIDs> [Minutes]             启动/追加游戏,Minutes 分钟后自动停止(省略则 35 分钟)
+playfor|f [Bots] <AppIDs|URLs> [Minutes]        启动/追加游戏,Minutes 分钟后自动停止(省略则 35 分钟)
+<AppID|SteamStoreURL|SteamDBURL> ... [Minutes]  控制台快捷启动当前 bot 的一个或多个游戏(省略则 35 分钟)
 playfor|f [Bots] status                         查看当前所有并发游戏的剩余倒计时与心跳状态
 playfor|f [Bots] cancel [AppIDs]                脱管定时器(指定或全部游戏继续在 Steam 运行,不再自动停止)
 playfor|f [Bots] stop [AppIDs]                  停止指定或全部游戏并在 Steam 上更新移除,恢复挂卡状态
@@ -36,10 +37,16 @@ playfor|f [Bots] stop [AppIDs]                  停止指定或全部游戏并�
 
 `f` 是 `playfor` 的单字母别名,两者完全等价。
 
+在 ASF **前台控制台**中，还可以直接粘贴游戏引用，不需要输入 `f`。纯 AppID、Steam 商店链接和 SteamDB 链接都只在本地解析，不会额外访问这些网页；该快捷形式只启动当前 bot 的一个或多个游戏，不支持在快捷形式中指定其他 bot。
+
+多个引用可以用空格、英文逗号、分号或中文逗号分隔。最后一个参数如果是 **1–3 位正数**，会作为所有本次引用的分钟数；否则全部视为游戏引用，使用默认 35 分钟。例如 `5574730 5583530 5076560` 是三个游戏各 35 分钟，`5574730 5583530 5076560 35` 是三个游戏各 35 分钟。
+
+Steam 实际存在三位 AppID（例如 `730`、`440`、`570`）。如果最后一个游戏本身是三位 AppID，且前面还有其它引用，请用逗号把它并入引用列表（如 `5574730,730`），避免被当成分钟数。
+
 | 参数 | 说明 |
 |---|---|
 | `[Bots]` | 可选。支持 `@all` / `@farming` / `@idle`、`A..C` 区间、正则,与 ASF 内置命令完全一致。省略则作用于发出命令的 bot |
-| `<AppIDs>` | 支持 `730`、`app/730`、`a/730`,多个用逗号分隔。与当前已有游戏合并计算,上限 32 个(Steam 网络硬限制) |
+| `<AppIDs>` | 支持 `730`、`app/730`、`a/730`、Steam 商店 `/app/730/` 链接、SteamDB `/app/730/` 链接。`f` / `playfor` 的多个引用用逗号、分号或中文逗号分隔；控制台裸输入还可以直接用连续空格分隔。与当前已有游戏合并计算,上限 32 个(Steam 网络硬限制) |
 | `[Minutes]` | 可选,省略即 **35 分钟**。支持小数,`0.5` = 30 秒,`1800` = 30 小时。上限 43000 分钟(约 29.8 天) |
 
 ### 多游戏并发挂机 (独立倒计时)
@@ -52,6 +59,40 @@ playfor|f [Bots] stop [AppIDs]                  停止指定或全部游戏并�
   - `!f stop 730`:立即从 Steam 停止 730,其余游戏继续挂;省略 AppID 则停止全部并恢复挂卡。
 
 Steam 聊天需加 `!` 前缀;IPC 模式不需要。
+
+ASF 前台控制台可直接输入：
+
+```
+5574730
+5574730 5583530 5076560
+5574730 5583530 5076560 35
+https://store.steampowered.com/app/5574730/
+https://store.steampowered.com/app/5574730/ https://steamdb.info/app/5283790/
+https://steamdb.info/app/5283790/
+https://steamdb.info/app/5283790/ 45
+```
+
+链接只接受 `store.steampowered.com` 和 `steamdb.info` 的 `/app/<AppID>/` 路径；SteamDB 的 `/sub/...` 链接不会启动游戏。裸输入末尾的 1–3 位正数会作为分钟数，因此三位 AppID 不在末尾或并入逗号列表时更安全。`status`、`cancel`、`stop` 仍通过 `f` 或 `playfor` 使用。
+
+### 二次确认
+
+所有会改变游戏状态的命令都会先显示待执行操作，包括快捷启动、`f` / `playfor` 启动或追加、`cancel` 和 `stop`。`status` 不触发确认。
+
+提示会列出目标 bot、AppID、操作类型和分钟数。回复以下任一内容：
+
+```
+y / yes / confirm / 确认 / 是       执行
+n / no / cancel / abort / 取消 / 否  放弃
+```
+
+如果 **10 秒**内没有回复，插件会自动执行原操作，并把结果写入 ASF 日志。新的动作命令会取消上一条待确认操作，只有最新一条会生效。待确认状态只保存在内存中，ASF 重启后自动失效。
+
+示例：
+
+```text
+Bot Savues: start/update 5574730+5583530+5076560 for 35 minute(s)
+Reply y/yes/confirm to execute, n/no/cancel to abort. Auto-executes in 10 second(s).
+```
 
 ### 自动执行 `std`
 
@@ -75,6 +116,9 @@ SteamTokenDumperPlugin 服务端有 5 分钟提交限流,高频触发是安全�
 !f cancel                               脱管当前 bot 全部游戏的定时器
 !f stop 730                             立即停掉 730,其余游戏继续挂
 !f stop                                 立即停止当前 bot 的全部游戏,恢复挂卡
+5574730                                 控制台直接启动 AppID
+https://store.steampowered.com/app/730/  控制台直接识别商店链接
+https://steamdb.info/app/730/ 60         控制台直接识别 SteamDB 链接并挂 60 分钟
 ```
 
 ---
@@ -273,8 +317,8 @@ cd ASF-TimedPlay
 打 tag 即可触发 CI 自动构建并发布 Release:
 
 ```bash
-git tag v1.8.0
-git push origin v1.8.0
+git tag v1.9.0
+git push origin v1.9.0
 ```
 
 CI 会用 tag 的版本号自动设置程序集版本，执行完整裁剪检查，自动打包 `TimedPlay.zip` 并发布到 GitHub Releases。

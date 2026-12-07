@@ -55,6 +55,14 @@ internal sealed class TimedPlayPlugin : IPlugin, IBot, IBotCommand, IBotConnecti
 	/// <summary>Duration applied when the command is given without one.</summary>
 	private const float DefaultMinutes = 35f;
 
+	private const string BareUsage = "<AppID|SteamStoreURL|SteamDBURL> ... [Minutes]";
+
+	private const int ConfirmationTimeoutSeconds = 10;
+
+	private static readonly TimeSpan ConfirmationTimeout = TimeSpan.FromMinutes(ConfirmationTimeoutSeconds / 60d);
+
+	private static readonly char[] GameReferenceSeparators = [',', ';', '，'];
+
 	/// <summary>Interval between automatic std executions. The server-side rate limit is 5 minutes.</summary>
 	private static readonly TimeSpan AutoStdInterval = TimeSpan.FromMinutes(6);
 
@@ -64,9 +72,13 @@ internal sealed class TimedPlayPlugin : IPlugin, IBot, IBotCommand, IBotConnecti
 	/// </summary>
 	private static readonly TimeSpan HeartbeatInterval = TimeSpan.FromMinutes(2);
 
-	private const string Usage = $"{Command}|{CommandShort} [Bots] <AppIDs> [Minutes] | {Command}|{CommandShort} [Bots] {SubCommandStatus} | {Command}|{CommandShort} [Bots] {SubCommandCancel} [AppIDs] | {Command}|{CommandShort} [Bots] {SubCommandStop} [AppIDs]";
+	private const string Usage = $"{Command}|{CommandShort} [Bots] <AppIDs|URLs> [Minutes] | {BareUsage} | {Command}|{CommandShort} [Bots] {SubCommandStatus} | {Command}|{CommandShort} [Bots] {SubCommandCancel} [AppIDs] | {Command}|{CommandShort} [Bots] {SubCommandStop} [AppIDs]";
 
 	private readonly ConcurrentDictionary<string, BotSession> Sessions = new(StringComparer.OrdinalIgnoreCase);
+
+	private readonly object PendingSync = new();
+
+	private PendingAction? Pending;
 
 	/// <summary>Timer for periodic std command execution.</summary>
 	private Timer? _stdDumpTimer;
@@ -86,6 +98,8 @@ internal sealed class TimedPlayPlugin : IPlugin, IBot, IBotCommand, IBotConnecti
 	public Task OnBotInit(Bot bot, CancellationToken cancellationToken) => Task.CompletedTask;
 
 	public Task OnBotDestroy(Bot bot, CancellationToken cancellationToken) {
+		CancelPendingFor(bot);
+
 		if (Sessions.TryRemove(bot.BotName, out BotSession? session)) {
 			session.Dispose();
 		}
@@ -131,12 +145,74 @@ internal sealed class TimedPlayPlugin : IPlugin, IBot, IBotCommand, IBotConnecti
 	}
 
 	public async Task<string?> OnBotCommand(Bot bot, EBotUserAccess access, string message, string[] args, ulong steamID = 0, CancellationToken cancellationToken = default) {
-		if ((args.Length < 1) || !IsCommand(args[0])) {
+		if (args.Length < 1) {
+			return null;
+		}
+
+		if (IsConfirmation(args[0]) || IsAbort(args[0])) {
+			if (access < EBotUserAccess.Master) {
+				return null;
+			}
+
+			if (args.Length != 1) {
+				return Format(bot, $"{Command}: confirmation response must be a single word.");
+			}
+
+			PendingAction? pending = TakePending();
+
+			if (pending == null) {
+				return Format(bot, $"{Command}: no pending operation to confirm.");
+			}
+
+			if (IsAbort(args[0])) {
+				if (!pending.TryClaim()) {
+					return Format(bot, $"{Command}: pending operation has already expired or been processed.");
+				}
+
+				pending.Dispose();
+
+				return Format(bot, $"{Command}: pending operation cancelled.");
+			}
+
+			if (!pending.TryClaim()) {
+				return Format(bot, $"{Command}: pending operation has already expired or been processed.");
+			}
+
+			try {
+				bot.ArchiLogger.LogGenericInfo($"{Command}: operation confirmed by user: {pending.Operation}");
+
+				return await pending.Action().ConfigureAwait(false);
+			} finally {
+				pending.Dispose();
+			}
+		}
+
+		bool isCommand = IsCommand(args[0]);
+
+		if (!isCommand && !IsAppIdList(args[0])) {
 			return null;
 		}
 
 		if (access < EBotUserAccess.Operator) {
 			return null;
+		}
+
+		if (!isCommand) {
+			if (access < EBotUserAccess.Master) {
+				return null;
+			}
+
+			if (!TryParseDirectArguments(args, out HashSet<uint> directGameIDs, out float directMinutes, out string? invalidReference)) {
+				return Format(bot, $"{Command}: invalid AppID or supported Steam URL `{invalidReference ?? args[0]}`. Usage: {BareUsage}");
+			}
+
+			if (directGameIDs.Count > MaxGamesPlayedConcurrently) {
+				return Format(bot, $"{Command}: too many AppIDs, the limit is {MaxGamesPlayedConcurrently}.");
+			}
+
+			string directOperation = $"Bot {bot.BotName}: start/update {DescribeGames(directGameIDs)} for {FormatDuration(TimeSpan.FromMinutes(directMinutes))}";
+
+			return QueueConfirmation(bot, directOperation, () => Start(bot, directGameIDs, directMinutes));
 		}
 
 		if (args.Length == 1) {
@@ -199,9 +275,7 @@ internal sealed class TimedPlayPlugin : IPlugin, IBot, IBotCommand, IBotConnecti
 				}
 			}
 
-			string[] cancelResponses = await Task.WhenAll(orderedTargets.Select(target => Cancel(target, cancelIDs))).ConfigureAwait(false);
-
-			return string.Join(Environment.NewLine, (IEnumerable<string>) cancelResponses);
+			return QueueConfirmation(bot, DescribeCancel(orderedTargets, cancelIDs), () => CancelMany(orderedTargets, cancelIDs));
 		}
 
 		if (subCommand.Equals(SubCommandStop, StringComparison.OrdinalIgnoreCase)) {
@@ -233,29 +307,23 @@ internal sealed class TimedPlayPlugin : IPlugin, IBot, IBotCommand, IBotConnecti
 				}
 			}
 
-			string[] stopResponses = await Task.WhenAll(orderedTargets.Select(target => Stop(target, stopIDs))).ConfigureAwait(false);
-
-			return string.Join(Environment.NewLine, (IEnumerable<string>) stopResponses);
+			return QueueConfirmation(bot, DescribeStop(orderedTargets, stopIDs), () => StopMany(orderedTargets, stopIDs));
 		}
 
 		if (access < EBotUserAccess.Master) {
 			return null;
 		}
 
-		string[] gameTokens = args[index].Split(SharedInfo.ListElementSeparators, StringSplitOptions.RemoveEmptyEntries);
-
-		if (gameTokens.Length == 0) {
-			return FormatAll(orderedTargets, $"{Command}: no AppIDs given.");
-		}
-
-		HashSet<uint> gameIDs = [];
-
-		foreach (string token in gameTokens) {
-			if (!TryParseAppId(token, out uint appID)) {
-				return FormatAll(orderedTargets, $"{Command}: invalid AppID `{token}`.");
+		if (!TryParseGameIDs(args[index], out HashSet<uint> gameIDs, out string? invalidGameToken)) {
+			if (invalidGameToken == null) {
+				return FormatAll(orderedTargets, $"{Command}: no AppIDs given.");
 			}
 
-			gameIDs.Add(appID);
+			return FormatAll(orderedTargets, $"{Command}: invalid AppID or URL `{invalidGameToken}`.");
+		}
+
+		if (gameIDs.Count == 0) {
+			return FormatAll(orderedTargets, $"{Command}: no AppIDs given.");
 		}
 
 		if (gameIDs.Count > MaxGamesPlayedConcurrently) {
@@ -280,19 +348,38 @@ internal sealed class TimedPlayPlugin : IPlugin, IBot, IBotCommand, IBotConnecti
 			return FormatAll(orderedTargets, $"{Command}: unexpected extra argument `{args[index + 2]}`. Custom game names are not supported. Usage: {Usage}");
 		}
 
-		string[] startResponses = await Task.WhenAll(orderedTargets.Select(target => Start(target, gameIDs, minutes))).ConfigureAwait(false);
-
-		return string.Join(Environment.NewLine, (IEnumerable<string>) startResponses);
+		return QueueConfirmation(bot, DescribeStart(orderedTargets, gameIDs, minutes), () => StartMany(orderedTargets, gameIDs, minutes));
 	}
 
 	private static bool IsCommand(string value) => value.Equals(Command, StringComparison.OrdinalIgnoreCase) || value.Equals(CommandShort, StringComparison.OrdinalIgnoreCase);
 
 	private static bool IsSubCommand(string value) => value.Equals(SubCommandStatus, StringComparison.OrdinalIgnoreCase) || value.Equals(SubCommandCancel, StringComparison.OrdinalIgnoreCase) || value.Equals(SubCommandStop, StringComparison.OrdinalIgnoreCase);
 
+	private static bool IsConfirmation(string value) =>
+		value.Equals("y", StringComparison.OrdinalIgnoreCase) ||
+		value.Equals("yes", StringComparison.OrdinalIgnoreCase) ||
+		value.Equals("confirm", StringComparison.OrdinalIgnoreCase) ||
+		value.Equals("确认", StringComparison.OrdinalIgnoreCase) ||
+		value.Equals("是", StringComparison.OrdinalIgnoreCase);
+
+	private static bool IsAbort(string value) =>
+		value.Equals("n", StringComparison.OrdinalIgnoreCase) ||
+		value.Equals("no", StringComparison.OrdinalIgnoreCase) ||
+		value.Equals("cancel", StringComparison.OrdinalIgnoreCase) ||
+		value.Equals("abort", StringComparison.OrdinalIgnoreCase) ||
+		value.Equals("取消", StringComparison.OrdinalIgnoreCase) ||
+		value.Equals("否", StringComparison.OrdinalIgnoreCase);
+
 	private async Task<string> Start(Bot bot, HashSet<uint> gameIDs, float minutes) {
 		BotSession session = Sessions.GetOrAdd(bot.BotName, _ => new BotSession(this, bot));
 
 		return await session.AddOrUpdateGamesAsync(gameIDs, TimeSpan.FromMinutes(minutes)).ConfigureAwait(false);
+	}
+
+	private async Task<string> StartMany(IEnumerable<Bot> targets, HashSet<uint> gameIDs, float minutes) {
+		string[] responses = await Task.WhenAll(targets.Select(target => Start(target, gameIDs, minutes))).ConfigureAwait(false);
+
+		return string.Join(Environment.NewLine, (IEnumerable<string>) responses);
 	}
 
 	private string GetStatus(Bot bot) {
@@ -311,12 +398,110 @@ internal sealed class TimedPlayPlugin : IPlugin, IBot, IBotCommand, IBotConnecti
 		return await session.CancelAsync(appIDs).ConfigureAwait(false);
 	}
 
+	private async Task<string> CancelMany(IEnumerable<Bot> targets, HashSet<uint>? appIDs) {
+		string[] responses = await Task.WhenAll(targets.Select(target => Cancel(target, appIDs))).ConfigureAwait(false);
+
+		return string.Join(Environment.NewLine, (IEnumerable<string>) responses);
+	}
+
 	private async Task<string> Stop(Bot bot, HashSet<uint>? appIDs) {
 		if (!Sessions.TryGetValue(bot.BotName, out BotSession? session) || !session.HasActiveTasks) {
 			return Format(bot, $"{Command}: no active games to stop.");
 		}
 
 		return await session.StopAsync(appIDs).ConfigureAwait(false);
+	}
+
+	private async Task<string> StopMany(IEnumerable<Bot> targets, HashSet<uint>? appIDs) {
+		string[] responses = await Task.WhenAll(targets.Select(target => Stop(target, appIDs))).ConfigureAwait(false);
+
+		return string.Join(Environment.NewLine, (IEnumerable<string>) responses);
+	}
+
+	private static string DescribeStart(IEnumerable<Bot> targets, HashSet<uint> gameIDs, float minutes) {
+		string games = DescribeGames(gameIDs);
+		string duration = FormatDuration(TimeSpan.FromMinutes(minutes));
+
+		return string.Join(Environment.NewLine, (IEnumerable<string>) targets.Select(target => $"Bot {target.BotName}: start/update {games} for {duration}"));
+	}
+
+	private string DescribeCancel(IEnumerable<Bot> targets, HashSet<uint>? appIDs) =>
+		string.Join(Environment.NewLine, (IEnumerable<string>) targets.Select(target => {
+			HashSet<uint> games = (appIDs == null) ? GetActiveGameIDs(target) : appIDs;
+
+			return $"Bot {target.BotName}: cancel timers for {DescribeGames(games)}; games keep running on Steam";
+		}));
+
+	private string DescribeStop(IEnumerable<Bot> targets, HashSet<uint>? appIDs) =>
+		string.Join(Environment.NewLine, (IEnumerable<string>) targets.Select(target => {
+			HashSet<uint> games = (appIDs == null) ? GetActiveGameIDs(target) : appIDs;
+
+			return $"Bot {target.BotName}: stop {DescribeGames(games)}";
+		}));
+
+	private HashSet<uint> GetActiveGameIDs(Bot bot) =>
+		Sessions.TryGetValue(bot.BotName, out BotSession? session) ? session.GetActiveGameIDs() : [];
+
+	private string QueueConfirmation(Bot bot, string operation, Func<Task<string>> action) {
+		PendingAction pending = new(bot, operation, action, ConfirmationTimeout, OnPendingTimeout);
+		PendingAction? previous;
+
+		lock (PendingSync) {
+			previous = Pending;
+			Pending = pending;
+		}
+
+		previous?.Dispose();
+		bot.ArchiLogger.LogGenericInfo($"{Command}: awaiting confirmation: {operation}");
+
+		return Format(bot, $"{Command}: pending operation:{Environment.NewLine}{operation}{Environment.NewLine}Reply y/yes/confirm to execute, n/no/cancel to abort. Auto-executes in {ConfirmationTimeoutSeconds} second(s).");
+	}
+
+	private PendingAction? TakePending() {
+		lock (PendingSync) {
+			PendingAction? pending = Pending;
+			Pending = null;
+
+			return pending;
+		}
+	}
+
+	private void CancelPendingFor(Bot bot) {
+		PendingAction? pending;
+
+		lock (PendingSync) {
+			pending = Pending;
+
+			if ((pending == null) || !pending.Bot.BotName.Equals(bot.BotName, StringComparison.OrdinalIgnoreCase)) {
+				return;
+			}
+
+			Pending = null;
+		}
+
+		pending.Dispose();
+	}
+
+	private async void OnPendingTimeout(PendingAction pending) {
+		if (!pending.TryClaim()) {
+			return;
+		}
+
+		lock (PendingSync) {
+			if (Pending == pending) {
+				Pending = null;
+			}
+		}
+
+		try {
+			string response = await pending.Action().ConfigureAwait(false);
+
+			pending.Bot.ArchiLogger.LogGenericInfo($"{Command}: confirmation timed out; {response}");
+		} catch (Exception e) {
+			pending.Bot.ArchiLogger.LogGenericException(e);
+		} finally {
+			pending.Dispose();
+		}
 	}
 
 	private void OnGameDue(Bot bot, uint appID) {
@@ -350,19 +535,179 @@ internal sealed class TimedPlayPlugin : IPlugin, IBot, IBotCommand, IBotConnecti
 	}
 
 	private static bool IsAppIdList(string text) {
-		string[] tokens = text.Split(SharedInfo.ListElementSeparators, StringSplitOptions.RemoveEmptyEntries);
+		return TryParseGameIDs(text, out _, out _);
+	}
 
-		if (tokens.Length == 0) {
+	private static bool TryParseGameIDs(string text, out HashSet<uint> gameIDs, out string? invalidToken) {
+		gameIDs = [];
+		invalidToken = null;
+
+		string trimmedText = text.Trim();
+
+		if (trimmedText.Length == 0) {
 			return false;
 		}
 
+		if (TryParseGameReference(trimmedText, out uint singleGameID)) {
+			gameIDs.Add(singleGameID);
+
+			return true;
+		}
+
+		string[] tokens = trimmedText.Split(GameReferenceSeparators, StringSplitOptions.RemoveEmptyEntries);
+
 		foreach (string token in tokens) {
-			if (!TryParseAppId(token, out _)) {
+			if (!TryParseGameReference(token, out uint appID)) {
+				invalidToken = token;
+
 				return false;
+			}
+
+			gameIDs.Add(appID);
+		}
+
+		return gameIDs.Count > 0;
+	}
+
+	private static bool TryParseDirectMinutes(string text, out float minutes) {
+		minutes = 0f;
+
+		string trimmed = text.Trim();
+
+		if (trimmed.Length == 0) {
+			return false;
+		}
+
+		if ((trimmed.Length > 3) && (trimmed.IndexOf('.') < 0)) {
+			return false;
+		}
+
+		return TryParseMinutes(trimmed, out minutes) && (minutes <= 999f);
+	}
+
+	private static bool TryParseDirectArguments(string[] args, out HashSet<uint> gameIDs, out float minutes, out string? invalidReference) {
+		gameIDs = [];
+		minutes = DefaultMinutes;
+		invalidReference = null;
+
+		int referenceCount = args.Length;
+
+		if ((args.Length >= 2) && TryParseDirectMinutes(args[args.Length - 1], out float parsedMinutes)) {
+			minutes = parsedMinutes;
+			referenceCount--;
+		}
+
+		for (int i = 0; i < referenceCount; i++) {
+			if (!TryParseGameIDs(args[i], out HashSet<uint> parsedGameIDs, out string? invalidToken)) {
+				invalidReference = invalidToken ?? args[i];
+
+				return false;
+			}
+
+			foreach (uint gameID in parsedGameIDs) {
+				gameIDs.Add(gameID);
 			}
 		}
 
-		return true;
+		return gameIDs.Count > 0;
+	}
+
+	private static bool TryParseMinutes(string text, out float minutes) {
+		if (!float.TryParse(text, NumberStyles.Number, CultureInfo.InvariantCulture, out minutes)) {
+			return false;
+		}
+
+		return (minutes > 0f) && (minutes <= MaxMinutes);
+	}
+
+	private static bool TryParseGameReference(string text, out uint appID) {
+		if (TryParseAppId(text, out appID)) {
+			return true;
+		}
+
+		string trimmed = text.Trim();
+
+		if (trimmed.Length == 0) {
+			return false;
+		}
+
+		if ((trimmed.IndexOf("://") < 0) &&
+			(trimmed.StartsWith("store.steampowered.com/", StringComparison.OrdinalIgnoreCase) ||
+				trimmed.StartsWith("steamdb.info/", StringComparison.OrdinalIgnoreCase) ||
+				trimmed.StartsWith("www.steamdb.info/", StringComparison.OrdinalIgnoreCase))) {
+			trimmed = "https://" + trimmed;
+		}
+
+		string[] supportedURIs = [
+			"https://store.steampowered.com",
+			"http://store.steampowered.com",
+			"https://steamdb.info",
+			"http://steamdb.info",
+			"https://www.steamdb.info",
+			"http://www.steamdb.info"
+		];
+
+		string? path = null;
+
+		foreach (string supportedURI in supportedURIs) {
+			if (!trimmed.StartsWith(supportedURI, StringComparison.OrdinalIgnoreCase)) {
+				continue;
+			}
+
+			int pathIndex = supportedURI.Length;
+
+			if ((trimmed.Length > pathIndex) && (trimmed[pathIndex] != '/') && (trimmed[pathIndex] != '?') && (trimmed[pathIndex] != '#')) {
+				continue;
+			}
+
+			path = trimmed.Substring(pathIndex);
+
+			break;
+		}
+
+		if (path == null) {
+			appID = 0;
+
+			return false;
+		}
+
+		int queryIndex = path.IndexOf('?');
+
+		if (queryIndex >= 0) {
+			path = path.Substring(0, queryIndex);
+		}
+
+		int fragmentIndex = path.IndexOf('#');
+
+		if (fragmentIndex >= 0) {
+			path = path.Substring(0, fragmentIndex);
+		}
+
+		const string StorePath = "/app/";
+		const string AgeCheckPath = "/agecheck/app/";
+
+		int idStart;
+
+		if (path.StartsWith(StorePath, StringComparison.OrdinalIgnoreCase)) {
+			idStart = StorePath.Length;
+		} else if (path.StartsWith(AgeCheckPath, StringComparison.OrdinalIgnoreCase)) {
+			idStart = AgeCheckPath.Length;
+		} else {
+			appID = 0;
+
+			return false;
+		}
+
+		int idEnd = path.IndexOf('/', idStart);
+		string idText = (idEnd >= 0) ? path.Substring(idStart, idEnd - idStart) : path.Substring(idStart);
+
+		if (uint.TryParse(idText, out appID) && (appID > 0)) {
+			return true;
+		}
+
+		appID = 0;
+
+		return false;
 	}
 
 	private static string DescribeGames(IEnumerable<uint> gameIDs) {
@@ -382,6 +727,46 @@ internal sealed class TimedPlayPlugin : IPlugin, IBot, IBotCommand, IBotConnecti
 	private static string FormatAll(IEnumerable<Bot> targets, string message) => string.Join(Environment.NewLine, (IEnumerable<string>) targets.Select(target => Format(target, message)));
 
 	private static string FormatUsage(IEnumerable<Bot> targets) => FormatAll(targets, $"usage: {Usage}");
+
+	private sealed class PendingAction : IDisposable {
+		private readonly object _sync = new();
+		private readonly Func<Task<string>> _action;
+		private Timer? _timer;
+		private bool _finished;
+
+		internal Bot Bot { get; }
+		internal string Operation { get; }
+		internal Func<Task<string>> Action => _action;
+
+		internal PendingAction(Bot bot, string operation, Func<Task<string>> action, TimeSpan timeout, Action<PendingAction> onTimeout) {
+			Bot = bot;
+			Operation = operation;
+			_action = action;
+			_timer = new Timer(_ => onTimeout(this), null, timeout, Timeout.InfiniteTimeSpan);
+		}
+
+		internal bool TryClaim() {
+			lock (_sync) {
+				if (_finished) {
+					return false;
+				}
+
+				_finished = true;
+				_timer?.Dispose();
+				_timer = null;
+
+				return true;
+			}
+		}
+
+		public void Dispose() {
+			lock (_sync) {
+				_finished = true;
+				_timer?.Dispose();
+				_timer = null;
+			}
+		}
+	}
 
 	private sealed class GameTask : IDisposable {
 		internal uint AppID { get; }
@@ -435,6 +820,8 @@ internal sealed class TimedPlayPlugin : IPlugin, IBot, IBotCommand, IBotConnecti
 		}
 
 		internal bool HasActiveTasks => !_tasks.IsEmpty || !_detachedGames.IsEmpty;
+
+		internal HashSet<uint> GetActiveGameIDs() => GetAllActiveGameIDs();
 
 		internal async Task<string> AddOrUpdateGamesAsync(HashSet<uint> gameIDs, TimeSpan duration) {
 			await _lock.WaitAsync().ConfigureAwait(false);
